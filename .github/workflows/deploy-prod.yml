@@ -51,36 +51,51 @@ jobs:
           npm run build
           cp -r ../dist/curzy-api ../../infrastructure/workers-dist/curzy-api
 
-      # Install the latest version of Terraform CLI and configure the Terraform CLI configuration file with a Terraform Cloud user API token
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v1
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+          tofu_version: 1.13.11
+          tofu_wrapper: false
 
-      # Since Terraform cloud does not support run variables at this time.
-      # Currently the only to way to pass variables is by creating a `*.auto.tfvars` variables file.
-      - name: Setup Terraform variables
-        working-directory: infrastructure
-        id: vars
+      # The Google provider reads a key file; the secret may hold the key JSON
+      # as is or base64 encoded (actions-hub/gcloud accepts both).
+      - name: Google credentials
+        env:
+          GOOGLE_KEY: ${{ secrets.GOOGLE_APP_ENGINE_CREDENTIALS }}
         run: |-
-          cat > pipeline.auto.tfvars <<EOF
-          cloudflare_api_token      = "${{ secrets.CLOUDFLARE_API_TOKEN }}"
-          allowed_origins           = "${{ secrets.ALLOWED_ORIGINS }}"
-          mongo_db_uri              = "${{ secrets.MONGO_DB_URI }}"
-          mongodb_atlas_private_key = "${{ secrets.ATLAS_DB_PROJECT_PRIVATE_API_KEY }}"
-          curzy_user_password       = "${{ secrets.MONGODB_USER_PASSWORD }}"
-          EOF
-          cat pipeline.auto.tfvars
+          umask 077
+          if [ "$(printf '%s' "$GOOGLE_KEY" | head -c 1)" = "{" ]; then
+            printf '%s' "$GOOGLE_KEY" > "$RUNNER_TEMP/gcp-key.json"
+          else
+            printf '%s' "$GOOGLE_KEY" | base64 -d > "$RUNNER_TEMP/gcp-key.json"
+          fi
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/gcp-key.json" >> "$GITHUB_ENV"
 
-      # Initialize a new or existing Terraform working directory by creating initial files, loading any remote state, downloading modules, etc.
-      - name: Terraform Init
+      # OpenTofu runs on this runner; the state is encrypted in the backend (infrastructure/init.tf).
+      - name: OpenTofu Init
         working-directory: infrastructure
-        run: terraform init
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STATE_R2_SECRET_ACCESS_KEY }}
+          TF_VAR_state_bucket: ${{ secrets.STATE_BUCKET }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.STATE_ACCOUNT_ID }}
+          TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}
+        run: tofu init -input=false
 
-      # Deploy infrastructure to production
-      - name: Terraform Apply
+      - name: OpenTofu Apply
         working-directory: infrastructure
-        run: terraform apply -auto-approve -input=false
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STATE_R2_SECRET_ACCESS_KEY }}
+          TF_VAR_state_bucket: ${{ secrets.STATE_BUCKET }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.STATE_ACCOUNT_ID }}
+          TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}
+          TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_allowed_origins: ${{ secrets.ALLOWED_ORIGINS }}
+          TF_VAR_mongo_db_uri: ${{ secrets.MONGO_DB_URI }}
+          TF_VAR_mongodb_atlas_private_key: ${{ secrets.ATLAS_DB_PROJECT_PRIVATE_API_KEY }}
+          TF_VAR_curzy_user_password: ${{ secrets.MONGODB_USER_PASSWORD }}
+        run: tofu apply -auto-approve -input=false
 
       - name: Deploy services to GCP app engine
         uses: actions-hub/gcloud@master
@@ -99,3 +114,7 @@ jobs:
         with:
           args: app deploy ./apps/feeder/cron.yaml
           cli: gcloud
+
+      - name: Remove Google credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gcp-key.json"
