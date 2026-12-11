@@ -21,6 +21,7 @@ typings/
 # Terraform related files
 .terraform
 env.auto.tfvars
+local.env
 
 # build output
 dist/
